@@ -2,8 +2,12 @@
   "name": "janus-demo",
   "version": "1.0.0",
   "description": "Video calling demo with Janus WebRTC server",
-  "main": "server.js",
+  "type": "module",
+  "main": "src/index.js",
   "scripts": {
+    "build": "npm install --omit=dev",
+    "build-config": "node -e \"var fs = require('fs');fs.createReadStream('src/config.template.js').pipe(fs.createWriteStream('src/config.js'));\"",
+    "start": "node src/index.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "repository": {
@@ -21,6 +25,8 @@
   },
   "homepage": "https://github.com/Shahilcoder/Janus-demo#readme",
   "dependencies": {
-    "janode": "^1.8.0"
+    "express": "^5.1.0",
+    "janode": "^1.8.0",
+    "socket.io": "^4.8.1"
   }
 }
