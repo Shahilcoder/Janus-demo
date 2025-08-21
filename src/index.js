@@ -117,30 +117,45 @@ function initFrontEnd() {
     const remote = `[${socket.request.connection.remoteAddress}:${socket.request.connection.remotePort}]`;
     Logger.info(`${LOG_NS} ${remote} connection with client established`);
 
-    const clientHandles = (function () {
-      let handles = [];
+    const msHandles = (function () {
+      const handles = {
+        pub: null,
+        sub: null,
+      };
 
       return {
-        insertHandle: handle => {
-          handles.push(handle);
+        setPubHandle: handle => {
+          handles.pub = handle;
+        },
+        setSubHandle: handle => {
+          handles.sub = handle;
+        },
+        getPubHandle: _ => {
+          return handles.pub;
+        },
+        getSubHandle: _ => {
+          return handles.sub;
         },
         getHandleByFeed: feed => {
-          return handles.find(h => h.feed === feed);
+          if (feed && handles.pub && feed === handles.pub.feed) return handles.pub;
+          if (!feed && handles.sub) return handles.sub;
+          return null;
         },
-        removeHandle: handle => {
-          handles = handles.filter(h => h.id !== handle.id);
+        detachPubHandle: async _ => {
+          if (handles.pub)
+            await handles.pub.detach().catch(() => { });
+          handles.pub = null;
         },
-        removeHandleByFeed: feed => {
-          handles = handles.filter(h => h.feed !== feed);
+        detachSubHandle: async _ => {
+          if (handles.sub)
+            await handles.sub.detach().catch(() => { });
+          handles.sub = null;
         },
-        leaveAll: () => {
-          const leaves = handles.map(h => h.leave().catch(() => { }));
-          return Promise.all(leaves);
-        },
-        detachAll: () => {
-          const detaches = handles.map(h => h.detach().catch(() => { }));
-          handles = [];
-          return Promise.all(detaches);
+        detachAll: async _ => {
+          const detaches = Object.values(handles).map(h => h && h.detach().catch(() => { }));
+          await Promise.all(detaches);
+          handles.pub = null;
+          handles.sub = null;
         },
       };
     })();
@@ -160,7 +175,7 @@ function initFrontEnd() {
       try {
         pubHandle = await janodeSession.attach(VideoRoomPlugin);
         Logger.info(`${LOG_NS} ${remote} videoroom publisher handle ${pubHandle.id} attached`);
-        clientHandles.insertHandle(pubHandle);
+        msHandles.setPubHandle(pubHandle);
 
         // custom videoroom publisher/manager events
 
@@ -176,19 +191,14 @@ function initFrontEnd() {
           replyEvent(socket, 'feed-joined', evtdata);
         });
 
-        pubHandle.on(VideoRoomPlugin.EVENT.VIDEOROOM_UNPUBLISHED, async evtdata => {
-          const handle = clientHandles.getHandleByFeed(evtdata.feed);
-          if (handle && handle.feed !== pubHandle.feed) {
-            clientHandles.removeHandleByFeed(evtdata.feed);
-            await handle.detach().catch(() => { });
-          }
+        pubHandle.on(VideoRoomPlugin.EVENT.VIDEOROOM_UNPUBLISHED, evtdata => {
           replyEvent(socket, 'unpublished', evtdata);
         });
 
         pubHandle.on(VideoRoomPlugin.EVENT.VIDEOROOM_LEAVING, async evtdata => {
-          const handle = clientHandles.getHandleByFeed(evtdata.feed);
-          clientHandles.removeHandleByFeed(evtdata.feed);
-          if (handle) await handle.detach().catch(() => { });
+          if (pubHandle.feed === evtdata.feed) {
+            await msHandles.detachPubHandle();
+          }
           replyEvent(socket, 'leaving', evtdata);
         });
 
@@ -201,9 +211,6 @@ function initFrontEnd() {
         });
 
         pubHandle.on(VideoRoomPlugin.EVENT.VIDEOROOM_KICKED, async evtdata => {
-          const handle = clientHandles.getHandleByFeed(evtdata.feed);
-          clientHandles.removeHandleByFeed(evtdata.feed);
-          if (handle) await handle.detach().catch(() => { });
           replyEvent(socket, 'kicked', evtdata);
         });
 
@@ -214,7 +221,7 @@ function initFrontEnd() {
         pubHandle.on(Janode.EVENT.HANDLE_HANGUP, evtdata => Logger.info(`${LOG_NS} ${pubHandle.name} hangup event ${JSON.stringify(evtdata)}`));
         pubHandle.on(Janode.EVENT.HANDLE_DETACHED, () => {
           Logger.info(`${LOG_NS} ${pubHandle.name} detached event`);
-          clientHandles.removeHandle(pubHandle);
+          msHandles.setPubHandle(null);
         });
         pubHandle.on(Janode.EVENT.HANDLE_TRICKLE, evtdata => Logger.info(`${LOG_NS} ${pubHandle.name} trickle event ${JSON.stringify(evtdata)}`));
 
@@ -224,62 +231,72 @@ function initFrontEnd() {
 
         Logger.info(`${LOG_NS} ${remote} joined sent`);
       } catch ({ message }) {
-        if (pubHandle) await pubHandle.detach().catch(() => { });
+        if (pubHandle) pubHandle.detach().catch(() => { });
         replyError(socket, message, joindata, _id);
       }
     });
 
     socket.on('subscribe', async (evtdata = {}) => {
       Logger.info(`${LOG_NS} ${remote} subscribe received`);
-      const { _id, data: joindata = {} } = evtdata;
+      const { _id, data: subscribedata = {} } = evtdata;
 
       if (!checkSessions(janodeSession, true, socket, evtdata)) return;
 
-      let subHandle;
+      let subHandle = msHandles.getSubHandle();
+      let response;
 
       try {
-        subHandle = await janodeSession.attach(VideoRoomPlugin);
-        Logger.info(`${LOG_NS} ${remote} videoroom listener handle ${subHandle.id} attached`);
-        clientHandles.insertHandle(subHandle);
+        if (!subHandle) {
+          subHandle = await janodeSession.attach(VideoRoomPlugin);
+          Logger.info(`${LOG_NS} ${remote} videoroom listener handle ${subHandle.id} attached`);
+          msHandles.setSubHandle(subHandle);
+          // generic videoroom events
+          subHandle.on(Janode.EVENT.HANDLE_WEBRTCUP, () => Logger.info(`${LOG_NS} ${subHandle.name} webrtcup event`));
+          subHandle.on(Janode.EVENT.HANDLE_SLOWLINK, evtdata => Logger.info(`${LOG_NS} ${subHandle.name} slowlink event ${JSON.stringify(evtdata)}`));
+          subHandle.on(Janode.EVENT.HANDLE_HANGUP, evtdata => Logger.info(`${LOG_NS} ${subHandle.name} hangup event ${JSON.stringify(evtdata)}`));
+          subHandle.once(Janode.EVENT.HANDLE_DETACHED, () => {
+            Logger.info(`${LOG_NS} ${subHandle.name} detached event`);
+            msHandles.setSubHandle(null);
+          });
+          subHandle.on(Janode.EVENT.HANDLE_TRICKLE, evtdata => Logger.info(`${LOG_NS} ${subHandle.name} trickle event ${JSON.stringify(evtdata)}`));
 
-        // generic videoroom events
-        subHandle.on(Janode.EVENT.HANDLE_WEBRTCUP, () => Logger.info(`${LOG_NS} ${subHandle.name} webrtcup event`));
-        subHandle.on(Janode.EVENT.HANDLE_SLOWLINK, evtdata => Logger.info(`${LOG_NS} ${subHandle.name} slowlink event ${JSON.stringify(evtdata)}`));
-        subHandle.on(Janode.EVENT.HANDLE_HANGUP, evtdata => Logger.info(`${LOG_NS} ${subHandle.name} hangup event ${JSON.stringify(evtdata)}`));
-        subHandle.once(Janode.EVENT.HANDLE_DETACHED, () => {
-          Logger.info(`${LOG_NS} ${subHandle.name} detached event`);
-          clientHandles.removeHandle(subHandle);
-        });
-        subHandle.on(Janode.EVENT.HANDLE_TRICKLE, evtdata => Logger.info(`${LOG_NS} ${subHandle.name} trickle event ${JSON.stringify(evtdata)}`));
-
-
-        // specific videoroom events
-        subHandle.on(VideoRoomPlugin.EVENT.VIDEOROOM_SC_SUBSTREAM_LAYER, evtdata => Logger.info(`${LOG_NS} ${subHandle.name} simulcast substream layer switched to ${evtdata.sc_substream_layer}`));
-        subHandle.on(VideoRoomPlugin.EVENT.VIDEOROOM_SC_TEMPORAL_LAYERS, evtdata => Logger.info(`${LOG_NS} ${subHandle.name} simulcast temporal layers switched to ${evtdata.sc_temporal_layers}`));
-
-        const response = await subHandle.joinListener(joindata);
+          // specific videoroom events
+          subHandle.on(VideoRoomPlugin.EVENT.VIDEOROOM_UPDATED, evtdata => {
+            Logger.info(`${LOG_NS} ${subHandle.name} updated event`);
+            replyEvent(socket, 'updated', evtdata);
+          });
+          response = await subHandle.joinSubscriber(subscribedata);
+        }
+        else {
+          response = await subHandle.update({
+            subscribe: subscribedata.streams,
+          });
+        }
 
         replyEvent(socket, 'subscribed', response, _id);
         Logger.info(`${LOG_NS} ${remote} subscribed sent`);
       } catch ({ message }) {
-        if (subHandle) await subHandle.detach().catch(() => { });
-        replyError(socket, message, joindata, _id);
+        replyError(socket, message, subscribedata, _id);
       }
     });
 
-    socket.on('publish', async (evtdata = {}) => {
-      Logger.info(`${LOG_NS} ${remote} publish received`);
-      const { _id, data: pubdata = {} } = evtdata;
+    socket.on('unsubscribe', async (evtdata = {}) => {
+      Logger.info(`${LOG_NS} ${remote} unsubscribe received`);
+      const { _id, data: unsubscribedata = {} } = evtdata;
 
-      const handle = clientHandles.getHandleByFeed(pubdata.feed);
-      if (!checkSessions(janodeSession, handle, socket, evtdata)) return;
+      let subHandle = msHandles.getSubHandle();
+      if (!checkSessions(janodeSession, subHandle, socket, evtdata)) return;
+      let response;
 
       try {
-        const response = await handle.publish(pubdata);
-        replyEvent(socket, 'published', response, _id);
-        Logger.info(`${LOG_NS} ${remote} published sent`);
+        response = await subHandle.update({
+          unsubscribe: unsubscribedata.streams,
+        });
+
+        replyEvent(socket, 'unsubscribed', response, _id);
+        Logger.info(`${LOG_NS} ${remote} unsubscribed sent`);
       } catch ({ message }) {
-        replyError(socket, message, pubdata, _id);
+        replyError(socket, message, unsubscribedata, _id);
       }
     });
 
@@ -287,7 +304,7 @@ function initFrontEnd() {
       Logger.info(`${LOG_NS} ${remote} configure received`);
       const { _id, data: confdata = {} } = evtdata;
 
-      const handle = clientHandles.getHandleByFeed(confdata.feed);
+      const handle = msHandles.getHandleByFeed(confdata.feed);
       if (!checkSessions(janodeSession, handle, socket, evtdata)) return;
 
       try {
@@ -304,7 +321,7 @@ function initFrontEnd() {
       Logger.info(`${LOG_NS} ${remote} unpublish received`);
       const { _id, data: unpubdata = {} } = evtdata;
 
-      const handle = clientHandles.getHandleByFeed(unpubdata.feed);
+      const handle = msHandles.getPubHandle();
       if (!checkSessions(janodeSession, handle, socket, evtdata)) return;
 
       try {
@@ -320,14 +337,14 @@ function initFrontEnd() {
       Logger.info(`${LOG_NS} ${remote} leave received`);
       const { _id, data: leavedata = {} } = evtdata;
 
-      const handle = clientHandles.getHandleByFeed(leavedata.feed);
+      const handle = msHandles.getHandleByFeed(leavedata.feed);
       if (!checkSessions(janodeSession, handle, socket, evtdata)) return;
 
       try {
         const response = await handle.leave();
         replyEvent(socket, 'leaving', response, _id);
         Logger.info(`${LOG_NS} ${remote} leaving sent`);
-        await handle.detach().catch(() => { });
+        handle.detach().catch(() => { });
       } catch ({ message }) {
         replyError(socket, message, leavedata, _id);
       }
@@ -337,7 +354,7 @@ function initFrontEnd() {
       Logger.info(`${LOG_NS} ${remote} start received`);
       const { _id, data: startdata = {} } = evtdata;
 
-      const handle = clientHandles.getHandleByFeed(startdata.feed);
+      const handle = msHandles.getSubHandle();
       if (!checkSessions(janodeSession, handle, socket, evtdata)) return;
 
       try {
@@ -353,7 +370,7 @@ function initFrontEnd() {
       Logger.info(`${LOG_NS} ${remote} pause received`);
       const { _id, data: pausedata = {} } = evtdata;
 
-      const handle = clientHandles.getHandleByFeed(pausedata.feed);
+      const handle = msHandles.getSubHandle();
       if (!checkSessions(janodeSession, handle, socket, evtdata)) return;
 
       try {
@@ -369,16 +386,11 @@ function initFrontEnd() {
       Logger.info(`${LOG_NS} ${remote} switch received`);
       const { _id, data: switchdata = {} } = evtdata;
 
-      const handle = clientHandles.getHandleByFeed(switchdata.from_feed);
+      const handle = msHandles.getSubHandle();
       if (!checkSessions(janodeSession, handle, socket, evtdata)) return;
 
       try {
-        const response = await handle.switch({
-          to_feed: switchdata.to_feed,
-          audio: switchdata.audio,
-          video: switchdata.video,
-          data: switchdata.data,
-        });
+        const response = await handle.switch(switchdata);
         replyEvent(socket, 'switched', response, _id);
         Logger.info(`${LOG_NS} ${remote} switched sent`);
       } catch ({ message }) {
@@ -391,7 +403,7 @@ function initFrontEnd() {
       Logger.info(`${LOG_NS} ${remote} trickle received`);
       const { _id, data: trickledata = {} } = evtdata;
 
-      const handle = clientHandles.getHandleByFeed(trickledata.feed);
+      const handle = msHandles.getHandleByFeed(trickledata.feed);
       if (!checkSessions(janodeSession, handle, socket, evtdata)) return;
 
       handle.trickle(trickledata.candidate).catch(({ message }) => replyError(socket, message, trickledata, _id));
@@ -402,7 +414,7 @@ function initFrontEnd() {
       Logger.info(`${LOG_NS} ${remote} trickle-complete received`);
       const { _id, data: trickledata = {} } = evtdata;
 
-      const handle = clientHandles.getHandleByFeed(trickledata.feed);
+      const handle = msHandles.getHandleByFeed(trickledata.feed);
       if (!checkSessions(janodeSession, handle, socket, evtdata)) return;
 
       handle.trickleComplete(trickledata.candidate).catch(({ message }) => replyError(socket, message, trickledata, _id));
@@ -412,8 +424,7 @@ function initFrontEnd() {
     socket.on('disconnect', async () => {
       Logger.info(`${LOG_NS} ${remote} disconnected socket`);
 
-      await clientHandles.leaveAll();
-      await clientHandles.detachAll();
+      await msHandles.detachAll();
     });
 
 
